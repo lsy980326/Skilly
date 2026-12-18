@@ -1,4 +1,7 @@
 import { featureKnowledge } from "./feature-knowledge.js";
+import { SqliteDecisions } from "./decisions.js";
+import { SqlitePlans } from "./plans.js";
+import { SqliteTeamFlow } from "./team.js";
 import { listOrder } from "./list-sort.js";
 import type { ListSort } from "../../../core/viewer/sorting.js";
 import { componentProjection } from "./component-links.js";
@@ -98,10 +101,21 @@ export class SqliteWorkReader implements WorkReader {
       }
       if (input.query) {
         const matched = version >= 4 ? discovery.predicate("f", input, true) : null;
+        const reportMatchSql = version >= 4
+          ? ` OR EXISTS (SELECT 1 FROM records m JOIN record_reports p ON p.project_id = m.project_id AND p.record_id = m.id
+              WHERE m.project_id = r.project_id AND m.run_id = r.id AND m.superseded_by IS NULL AND instr(lower(
+                coalesce(json_extract(p.report_json, '$.title'), '') || ' ' ||
+                coalesce(json_extract(p.report_json, '$.summary'), '') || ' ' ||
+                coalesce(json_extract(p.report_json, '$.technical.files'), '') || ' ' ||
+                coalesce(json_extract(p.report_json, '$.technical.symbols'), '')
+              ), lower(?)) > 0)`
+          : "";
         filters.push("(instr(lower(r.goal),lower(?)) > 0 OR instr(lower(r.repository),lower(?)) > 0" +
           (version >= 4 ? " OR EXISTS (SELECT 1 FROM run_details d WHERE d.project_id = r.project_id AND d.run_id = r.id AND instr(lower(d.title),lower(?)) > 0)" : "") +
+          reportMatchSql +
           (matched ? ` OR EXISTS (SELECT 1 FROM run_features x JOIN features f ON f.project_id=x.project_id AND f.key=x.feature_key WHERE x.project_id=r.project_id AND x.run_id=r.id AND ${matched.sql})` : "") + ")");
-        values.push(input.query, input.query); if (version >= 4) values.push(input.query);
+        values.push(input.query, input.query);
+        if (version >= 4) values.push(input.query, input.query);
         if (matched) values.push(...matched.params);
       }
       if (options.completedBetween) filteredTotal = Number(this.db.prepare(`SELECT count(*) AS total FROM runs r WHERE ${filters.join(" AND ")}`).get(...values)?.["total"]);
@@ -156,6 +170,22 @@ export class SqliteWorkReader implements WorkReader {
             const features = this.db.prepare(`SELECT f.* FROM features f JOIN run_features x ON x.project_id=f.project_id AND x.feature_key=f.key
               WHERE x.project_id=? AND x.run_id=? AND ${matched.sql} ORDER BY f.key LIMIT 9`).all(pid,text(row,"id"),...matched.params);
             for (const feature of features) reasons.push(...discovery.reasons({key:text(feature,"key"),name:text(feature,"name"),description:text(feature,"description")},taskScope));
+            const needle = input.query.toLowerCase();
+            const reports = this.db.prepare(`SELECT p.report_json FROM records m JOIN record_reports p ON p.project_id=m.project_id AND p.record_id=m.id
+              WHERE m.project_id=? AND m.run_id=? AND m.superseded_by IS NULL ORDER BY m.seq DESC LIMIT 8`).all(pid, text(row, "id"));
+            for (const repRow of reports) {
+              if (reasons.length > 8) break;
+              const parsed = reportSchema.parse(JSON.parse(text(repRow, "report_json")));
+              for (const file of parsed.technical?.files ?? []) {
+                if (file.toLowerCase().includes(needle)) reasons.push({ kind: "report_file", label: "보고된 파일", value: file });
+              }
+              for (const symbol of parsed.technical?.symbols ?? []) {
+                if (symbol.toLowerCase().includes(needle)) reasons.push({ kind: "report_symbol", label: "보고된 심볼", value: symbol });
+              }
+              for (const [kind, label, value] of [["report_title", "보고 제목", parsed.title], ["report_summary", "보고 요약", parsed.summary]] as const) {
+                if (value.toLowerCase().includes(needle)) reasons.push({ kind, label, value: Array.from(value).slice(0, 120).join("") });
+              }
+            }
             item["match_reasons_truncated"] = reasons.length > 8 || features.length > 8;
           }
           item["match_reasons"] = json({items:reasons.slice(0,8)})["items"]!;
@@ -212,6 +242,119 @@ export class SqliteWorkReader implements WorkReader {
     }
     if (rows.length > items.length) response["next_offset"] = offset + items.length;
     return response;
+  }
+
+  briefing(projectId: string, scope: { repository: string; environment: string; component?: string | undefined }): JsonObject {
+    const empty: JsonObject = {
+      active_decisions: [],
+      incomplete_plans: [],
+      recent_summaries: [],
+      pending_handoffs: [],
+      claims_verified: false,
+      agent_reports_promoted: false,
+    };
+    if (!this.db.prepare("SELECT 1 FROM projects WHERE id = ?").get(projectId)) return empty;
+    const version = this.version();
+
+    const activeDecisions: JsonObject[] = [];
+    if (version >= 13) {
+      const page = new SqliteDecisions(this.db).query({
+        project_id: projectId, repository: scope.repository, environment: scope.environment,
+        query: "", offset: 0, limit: 8,
+      });
+      const rawItems = Array.isArray(page["items"]) ? page["items"] : [];
+      const activeOnly = rawItems.filter((entry): entry is JsonObject =>
+        entry !== null && typeof entry === "object" && !Array.isArray(entry)
+        && (entry["status"] === "current" || entry["status"] === "conflict")
+        && (!scope.component || !entry["component_key"] || entry["component_key"] === scope.component));
+      for (const entry of activeOnly.slice(0, 4)) {
+        const rawChoices = Array.isArray(entry["active_choices"]) ? entry["active_choices"] : [];
+        const choices = rawChoices
+          .filter((c): c is JsonObject => c !== null && typeof c === "object" && !Array.isArray(c))
+          .slice(0, 2)
+          .map(c => json({
+            choice_key: c["choice_key"] ?? null,
+            summary: typeof c["summary"] === "string" ? Array.from(c["summary"]).slice(0, 160).join("") : "",
+            record_id: c["record_id"] ?? null,
+          }));
+        activeDecisions.push(json({
+          subject: entry["subject"],
+          title: entry["title"],
+          status: entry["status"],
+          ...(entry["component_key"] ? { component_key: entry["component_key"] } : {}),
+          ...(entry["feature_key"] ? { feature_key: entry["feature_key"] } : {}),
+          choices,
+          last_record_id: entry["last_record_id"] ?? null,
+        }));
+      }
+    }
+
+    const incompletePlans: JsonObject[] = [];
+    if (version >= 11) {
+      const plans = new SqlitePlans(this.db, this.sources);
+      const planPage = plans.query(
+        { project_id: projectId, repository: scope.repository, environment: scope.environment },
+        { ...(scope.component ? { component: scope.component } : {}), offset: 0, limit: 4, sort: "active" },
+      );
+      const rawPlans = Array.isArray(planPage["items"]) ? planPage["items"] : [];
+      for (const plan of rawPlans) {
+        if (!plan || typeof plan !== "object" || Array.isArray(plan) || incompletePlans.length >= 3) continue;
+        const detail = plans.query(
+          { project_id: projectId, repository: scope.repository, environment: scope.environment },
+          { plan_key: String(plan["plan_key"]) },
+        );
+        const allItems = Array.isArray(detail["items"]) ? detail["items"] : [];
+        const remaining = allItems.filter((i): i is JsonObject =>
+          i !== null && typeof i === "object" && !Array.isArray(i) && i["state"] !== "completed"
+          && (!scope.component || !i["component_key"] || i["component_key"] === scope.component));
+        if (remaining.length === 0) continue;
+        incompletePlans.push(json({
+          plan_key: plan["plan_key"],
+          version: plan["version"],
+          title: plan["title"],
+          progress: plan["progress"] ?? null,
+          remaining_total: remaining.length,
+          remaining_items: remaining.slice(0, 4).map(i => ({
+            key: i["key"],
+            title: typeof i["title"] === "string" ? Array.from(i["title"]).slice(0, 120).join("") : "",
+            state: i["state"],
+          })),
+        }));
+      }
+    }
+
+    const summaryRows = this.db.prepare(`SELECT r.id, r.run_id, r.body, r.recorded_at
+      ${version >= 4 ? ", p.report_json" : ", NULL AS report_json"}
+      FROM records r
+      ${version >= 4 ? "LEFT JOIN record_reports p ON p.project_id = r.project_id AND p.record_id = r.id" : ""}
+      WHERE r.project_id = ? AND r.repository = ? AND r.environment = ? AND r.topic = 'task-summary' AND r.superseded_by IS NULL
+      ORDER BY r.seq DESC LIMIT 3`).all(projectId, scope.repository, scope.environment);
+    const recentSummaries: JsonObject[] = summaryRows.map(row => {
+      const parsed = typeof row["report_json"] === "string" ? reportSchema.parse(JSON.parse(row["report_json"])) : undefined;
+      const summarySource = parsed?.summary ?? text(row, "body");
+      return json({
+        record_id: text(row, "id"),
+        run_id: text(row, "run_id"),
+        recorded_at: text(row, "recorded_at"),
+        ...(parsed?.title ? { title: parsed.title } : {}),
+        summary: Array.from(summarySource).slice(0, 200).join(""),
+        ...(parsed?.next_steps?.length ? { next_steps: parsed.next_steps.slice(0, 3).map(s => Array.from(s).slice(0, 120).join("")) } : {}),
+      });
+    });
+
+    const pendingHandoffs = new SqliteTeamFlow(this.db, this.now).incomingForBriefing(projectId, {
+      repository: scope.repository,
+      environment: scope.environment,
+    });
+
+    return json({
+      active_decisions: activeDecisions,
+      incomplete_plans: incompletePlans,
+      recent_summaries: recentSummaries,
+      pending_handoffs: pendingHandoffs,
+      claims_verified: false,
+      agent_reports_promoted: false,
+    });
   }
 }
 

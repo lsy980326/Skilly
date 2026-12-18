@@ -1,4 +1,5 @@
 import { acknowledgeRun } from "./run-reviews.js";
+import { updateTeamHandoff } from "./team-flow.js";
 import { attachmentRoute } from "./attachments.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync, lstatSync } from "node:fs";
@@ -21,6 +22,8 @@ const assets = new Map([
   ["/remote-recovery.css",{file:"remote-recovery.css",type:"text/css; charset=utf-8"}],
   ["/current-knowledge.js", {file:"current-knowledge.js",type:"text/javascript; charset=utf-8"}],
   ["/current-knowledge.css", {file:"current-knowledge.css",type:"text/css; charset=utf-8"}],
+  ["/team-flow.js", {file:"team-flow.js",type:"text/javascript; charset=utf-8"}],
+  ["/team-flow.css", {file:"team-flow.css",type:"text/css; charset=utf-8"}],
   ["/factory-geometry.js", { file: "factory-geometry.js", type: "text/javascript; charset=utf-8" }],
   ["/factory-motion.js", { file: "factory-motion.js", type: "text/javascript; charset=utf-8" }],
   ["/factory-scene.js", { file: "factory-scene.js", type: "text/javascript; charset=utf-8" }],
@@ -87,9 +90,10 @@ export async function startViewer(options: { db: string; port?: number; sessionT
     }
     const documentPost = request.method === "POST" && /^\/api\/documents\/(preview|import)$/.test(request.url ?? "");
     const reviewPost = request.method === "POST" && request.url === "/api/runs/acknowledge";
+    const teamFlowPost = request.method === "POST" && request.url === "/api/team-flow/update";
     const remotePost=request.method==='POST'&&request.url==='/api/remote-recovery/recover';
     const attachmentPost=request.method==='POST'&&request.url==='/api/attachments';
-    if (request.method !== "GET" && !documentPost && !reviewPost && !remotePost && !attachmentPost) {
+    if (request.method !== "GET" && !documentPost && !reviewPost && !teamFlowPost && !remotePost && !attachmentPost) {
       response.setHeader("Allow", "GET");
       json(response, 405, { error: "조회만 지원합니다." }); return;
     }
@@ -113,12 +117,16 @@ export async function startViewer(options: { db: string; port?: number; sessionT
         if (request.headers.origin !== origin) { json(response, 403, { error: "Skilly 화면에서 확인 완료를 눌러 주세요." }); return; }
         json(response, 200, await acknowledgeRun(options.db, request)); return;
       }
+      if (teamFlowPost) {
+        if (request.headers.origin !== origin) { json(response, 403, { error: "Skilly 화면에서 상태 변경을 눌러 주세요." }); return; }
+        json(response, 200, await updateTeamHandoff(options.db, request)); return;
+      }
       if (documentPost) {
         if (request.headers.origin !== origin) { json(response, 403, { error: "Skilly 화면에서 문서를 선택해 주세요." }); return; }
         const input = await documentBody(request);
         json(response, 200, await documents.call(url.pathname.endsWith("/preview") ? "preview" : "import", input, reader)); return;
       }
-      const allowed = new Set(["project", "offset", "query", "state", "before", "component", "feature", "view", "skill", "version", "document", "compare", "review", "completed_within", "repository", "environment", "plan", "sort", "subject", "history_offset", "decisions_offset", "plans_offset", "features_offset", "limit"]);
+      const allowed = new Set(["project", "offset", "query", "state", "before", "component", "feature", "view", "skill", "version", "document", "compare", "review", "completed_within", "repository", "environment", "plan", "sort", "subject", "history_offset", "decisions_offset", "plans_offset", "features_offset", "limit", "member_key", "stale_minutes"]);
       if ([...url.searchParams.keys()].some(key => !allowed.has(key))) {
         throw new ViewerError("invalid_input", "지원하지 않는 조회 조건입니다.");
       }
@@ -133,6 +141,21 @@ export async function startViewer(options: { db: string; port?: number; sessionT
           options[field] = Number(raw);
         }
         json(response, 200, reader.currentKnowledge(project, options)); return;
+      }
+      if (url.pathname === "/api/team-flow") {
+        const options: Record<string, unknown> = {};
+        for (const field of ["repository", "environment", "member_key", "state"]) {
+          if (url.searchParams.has(field)) {
+            const key = field === "state" ? "status" : field;
+            options[key] = url.searchParams.get(field);
+          }
+        }
+        if (url.searchParams.has("stale_minutes")) {
+          const raw = url.searchParams.get("stale_minutes")!;
+          if (!/^\d{1,5}$/.test(raw)) throw new ViewerError("invalid_input", "정지 기준 분을 확인해 주세요.");
+          options["stale_minutes"] = Number(raw);
+        }
+        json(response, 200, reader.teamFlow(project, options)); return;
       }
       if(url.pathname === "/api/decisions") {
         const filters=Object.fromEntries(["subject","repository","environment","component","feature"].filter(key=>url.searchParams.has(key)).map(key=>[key,url.searchParams.get(key)!]));

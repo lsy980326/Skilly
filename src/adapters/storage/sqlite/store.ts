@@ -1,4 +1,5 @@
 import { SqliteCurrentKnowledge } from "./current-knowledge.js";
+import { SqliteTeamFlow } from "./team.js";
 import { SqliteTaskSkills } from "./task-skills.js";
 import { SqliteAttachmentLibrary } from "./mcp-attachments.js";
 import { SqlitePlans } from "./plans.js";
@@ -35,6 +36,7 @@ export class SqliteMemoryStore implements MemoryStore {
   readonly decisions: SqliteDecisions;
   readonly taskSkills: SqliteTaskSkills;
   readonly attachments: SqliteAttachmentLibrary;
+  readonly team: SqliteTeamFlow;
 
   constructor(private readonly path: string, sources?: SourceProvider, bindings: InstallationComponent[] = []) {
     this.db = new DatabaseSync(path, { enableForeignKeyConstraints: true, enableDoubleQuotedStringLiterals: false });
@@ -51,6 +53,7 @@ export class SqliteMemoryStore implements MemoryStore {
       this.decisions = new SqliteDecisions(this.db);
       this.taskSkills = new SqliteTaskSkills(this.db);
       this.attachments = new SqliteAttachmentLibrary(this.db,this.path);
+      this.team = new SqliteTeamFlow(this.db);
     } catch (error) {
       this.db.close();
       throw storageError(error);
@@ -155,29 +158,74 @@ export class SqliteMemoryStore implements MemoryStore {
   }
 
   async query(input: RecordQuery): Promise<MemoryRecord[]> {
-    const conditions = ["r.project_id = ?", "r.environment = ?", "r.repository = ?", "r.seq < ?", "r.seq <= ?"];
-    const params: SQLInputValue[] = [input.project_id, input.environment, input.repository, input.after_seq, input.snapshot_seq];
+    const baseConditions = ["r.project_id = ?", "r.environment = ?", "r.repository = ?", "r.seq < ?", "r.seq <= ?"];
+    const baseParams: SQLInputValue[] = [input.project_id, input.environment, input.repository, input.after_seq, input.snapshot_seq];
     if (!input.history) {
-      conditions.push("r.superseded_by IS NULL");
+      baseConditions.push("r.superseded_by IS NULL");
       if (input.source_fingerprint) {
-        conditions.push("(r.source_fingerprint IS NULL OR r.source_fingerprint = ?)");
-        params.push(input.source_fingerprint);
+        baseConditions.push("(r.source_fingerprint IS NULL OR r.source_fingerprint = ?)");
+        baseParams.push(input.source_fingerprint);
       }
     }
-    if (input.topic) { conditions.push("r.topic = ?"); params.push(input.topic); }
-    const terms = input.query.match(/[\p{L}\p{N}_]+/gu)?.slice(0, 12) ?? [];
-    if (input.query && terms.length === 0) return [];
-    if (terms.length) {
-      // Quotes/operators are never accepted as FTS syntax. Short Korean terms
-      // also use a substring path inside the already-fixed project scope.
-      const fts = terms.map(term => `"${term}"*`).join(" AND ");
-      const substring = terms.map(() => "(instr(lower(r.body), lower(?)) > 0 OR instr(lower(r.topic), lower(?)) > 0)").join(" AND ");
-      conditions.push(`(r.seq IN (SELECT rowid FROM record_search WHERE record_search MATCH ?) OR (${substring}))`);
-      params.push(fts, ...terms.flatMap(term => [term, term]));
+    if (input.topic) { baseConditions.push("r.topic = ?"); baseParams.push(input.topic); }
+    const rawTerms = input.query.match(/[\p{L}\p{N}_]+/gu)?.slice(0, 12) ?? [];
+    if (input.query && rawTerms.length === 0) return [];
+    if (rawTerms.length === 0) {
+      return this.db.prepare(`SELECT r.* FROM records r WHERE ${baseConditions.join(" AND ")} ORDER BY r.seq DESC LIMIT ?`)
+        .all(...baseParams, input.limit).map(recordFrom);
     }
-    params.push(input.limit);
-    return this.db.prepare(`SELECT r.* FROM records r WHERE ${conditions.join(" AND ")} ORDER BY r.seq DESC LIMIT ?`)
-      .all(...params).map(recordFrom);
+    const terms = [...new Set(rawTerms.map(term => term.toLowerCase()))];
+    const hasReports = Number(this.db.prepare("PRAGMA user_version").get()?.["user_version"]) >= 4;
+    const reportTextSql = `coalesce(json_extract(p.report_json, '$.title'), '') || ' ' ||
+      coalesce(json_extract(p.report_json, '$.summary'), '') || ' ' ||
+      coalesce(json_extract(p.report_json, '$.changes'), '') || ' ' ||
+      coalesce(json_extract(p.report_json, '$.limitations'), '') || ' ' ||
+      coalesce(json_extract(p.report_json, '$.next_steps'), '') || ' ' ||
+      coalesce(json_extract(p.report_json, '$.technical.files'), '') || ' ' ||
+      coalesce(json_extract(p.report_json, '$.technical.symbols'), '') || ' ' ||
+      coalesce(json_extract(p.report_json, '$.technical.commands'), '') || ' ' ||
+      coalesce(json_extract(p.report_json, '$.technical.context'), '')`;
+    const singleTermSql = hasReports
+      ? `(instr(lower(r.body), lower(?)) > 0 OR instr(lower(r.topic), lower(?)) > 0 OR EXISTS (SELECT 1 FROM record_reports p WHERE p.project_id = r.project_id AND p.record_id = r.id AND instr(lower(${reportTextSql}), lower(?)) > 0))`
+      : `(instr(lower(r.body), lower(?)) > 0 OR instr(lower(r.topic), lower(?)) > 0)`;
+    const bindTerm = (term: string): SQLInputValue[] => hasReports ? [term, term, term] : [term, term];
+
+    // Pass 1: strict AND across body, topic, and structured report fields (title, summary, files, symbols).
+    const ftsAnd = terms.map(term => `"${term}"*`).join(" AND ");
+    const allTermsSql = terms.map(() => singleTermSql).join(" AND ");
+    const strictConditions = [...baseConditions, `(r.seq IN (SELECT rowid FROM record_search WHERE record_search MATCH ?) OR (${allTermsSql}))`];
+    const strictParams: SQLInputValue[] = [...baseParams, ftsAnd, ...terms.flatMap(bindTerm), input.limit];
+    const strictRows = this.db.prepare(`SELECT r.* FROM records r WHERE ${strictConditions.join(" AND ")} ORDER BY r.seq DESC LIMIT ?`)
+      .all(...strictParams).map(recordFrom);
+    if (strictRows.length > 0 || terms.length < 2) return strictRows;
+
+    // Pass 2: multi-term partial-match fallback when strict AND returns 0 rows.
+    // Try highest overlap tiers first so cursor pagination (r.seq < after_seq) remains monotonic within the winning tier.
+    const ftsOr = terms.map(term => `"${term}"*`).join(" OR ");
+    const anyTermsSql = terms.map(() => singleTermSql).join(" OR ");
+    const scoreSql = terms.map(() => `CASE WHEN ${singleTermSql} THEN 1 ELSE 0 END`).join(" + ");
+    const candidateGate = `(r.seq IN (SELECT rowid FROM record_search WHERE record_search MATCH ?) OR (${anyTermsSql}))`;
+    const candidateParams: SQLInputValue[] = [ftsOr, ...terms.flatMap(bindTerm)];
+    const scoreParams: SQLInputValue[] = terms.flatMap(bindTerm);
+    const tiers = [...new Set([
+      Math.max(1, Math.ceil(terms.length * 0.75)),
+      Math.max(1, Math.ceil(terms.length * 0.5)),
+      ...(terms.length >= 4 ? [2] : []),
+      1,
+    ])].filter(tier => tier < terms.length).sort((a, b) => b - a);
+    for (const minScore of tiers) {
+      const tierConditions = [...baseConditions, candidateGate, `(${scoreSql}) >= ?`];
+      const tierRows = this.db.prepare(`SELECT r.*, (${scoreSql}) AS _match_score FROM records r
+        WHERE ${tierConditions.join(" AND ")} ORDER BY r.seq DESC LIMIT ?`)
+        .all(...scoreParams, ...baseParams, ...candidateParams, ...scoreParams, minScore, input.limit);
+      if (tierRows.length > 0) {
+        if (input.after_seq === Number.MAX_SAFE_INTEGER && tierRows.length < input.limit) {
+          tierRows.sort((a, b) => Number(b["_match_score"]) - Number(a["_match_score"]) || Number(b["seq"]) - Number(a["seq"]));
+        }
+        return tierRows.map(recordFrom);
+      }
+    }
+    return [];
   }
 
   async commit(change: Mutation): Promise<"committed" | "conflict"> {

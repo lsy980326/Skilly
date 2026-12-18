@@ -14,6 +14,7 @@ import { reportSchema, workLinks, workKey } from "../core/work/schema.js";
 import type { TaskEvents } from "../core/memory/task-events.js";
 import type { AttachmentLibrary } from "../core/attachments/mcp.js";
 import { attachmentTools } from "./mcp/attachment-tools.js";
+import { handoffTaskFields, handoffStatuses, registerMemberFields, updateHandoffFields, type TeamFlowLibrary } from "../core/team/model.js";
 
 export const MAX_INPUT_BYTES = 128 * 1024;
 export const MAX_FRAME_BYTES = 160 * 1024;
@@ -28,7 +29,7 @@ const runId = { ...projectId, run_id: id };
 const idempotency = { idempotency_key: key };
 
 export function createTools(service: MemoryService, bound?: BoundMemory, recovery?: WriteRecovery,
-  retry?: (tool: string, input: JsonObject) => Promise<JsonObject>, skills?: SkillLibrary, documents?: MarkdownLibrary, taskEvents?: TaskEvents, plans?: SqlitePlans, knowledge?: CurrentKnowledgeReader, attachments?:AttachmentLibrary): Record<string, ToolDefinition> {
+  retry?: (tool: string, input: JsonObject) => Promise<JsonObject>, skills?: SkillLibrary, documents?: MarkdownLibrary, taskEvents?: TaskEvents, plans?: SqlitePlans, knowledge?: CurrentKnowledgeReader, attachments?:AttachmentLibrary, team?: TeamFlowLibrary): Record<string, ToolDefinition> {
   const tools: Record<string, ToolDefinition> = {
     memory_register_project: define(
       "Register a project in this local, single-user database. Reuse the returned project ID.",
@@ -43,7 +44,7 @@ export function createTools(service: MemoryService, bound?: BoundMemory, recover
       input => service.listProjects(input.cursor, input.limit),
     ),
     memory_begin_task: define(
-      "Begin a local SQLite task after recalling context. A configured component defaults new tasks when components are omitted or empty; explicit components and identical legacy retry receipts are preserved. Optionally supply actor (the known assistant/operator label); this is a declaration, not authenticated identity. No upload or execution collector.",
+      "Begin a local SQLite task for repository edits, durable root-cause diagnosis, or explicit decisions/plans. Returns startup_briefing (active decisions, incomplete plans, recent summaries); skip opening a task for pure read-only Q&A or lightweight reviews. Configured component defaults omitted components; legacy retry receipts are preserved.",
       false,
       z.strictObject({
         ...projectId, ...idempotency, goal: z.string().trim().min(1).max(2000),
@@ -79,7 +80,7 @@ export function createTools(service: MemoryService, bound?: BoundMemory, recover
       input => service.finishTask(input),
     ),
     memory_query_context: define(
-      "Search local SQLite in the selected project, repository and environment. No external service. Results are unverified reports, not current facts. Default excludes superseded and explicitly mismatched source versions; history includes them.",
+      "Search local SQLite across record body, topic, and structured report fields (title, summary, changes, technical.files, technical.symbols, commands) with multi-term partial-match fallback. Returns report_summary when present. Results are unverified reports; default excludes superseded and mismatched source versions.",
       true,
       z.strictObject({
         ...projectId, query: z.string().trim().max(200).default("")
@@ -98,7 +99,7 @@ export function createTools(service: MemoryService, bound?: BoundMemory, recover
         component:z.union([workKey,z.literal("")]).optional(),feature:z.union([workKey,z.literal("")]).optional(),subject:workKey.optional(),query:z.string().trim().max(200).default(""),
         history_offset:z.int().min(0).max(200).default(0),offset:z.int().min(0).max(1000000).default(0),limit:z.int().min(1).max(20).default(12)}),input=>service.queryDecisions(input)),
     memory_query_overview: define(
-      "Read components, features or tasks with structured reports. query searches feature names, explicitly registered aliases and repository-relative code path segments, and existing linked tasks; match_reasons explains matches. Does not scan files, infer links or classify history. Register aliases/code_paths explicitly in features on begin/checkpoint; same aliases may yield multiple candidates. coverage=service explicitly spans repositories in this project; default repository scope stays bound. Feature current_knowledge evaluates direct test observations as current/stale/conflict/unknown with reasons and execution IDs. Current is Git-version compatibility, not verified feature correctness; read counts/results and truncation. AI reports are never promoted. Reports and feature states remain unverified. Retrieve original evidence on the record's configured connection; service reads do not broaden write permissions.",
+      "Read components, features or tasks with structured reports. query searches task goals/titles, structured report titles/summaries/technical files & symbols, feature names, registered aliases and code path segments, with match_reasons. coverage=service spans repositories in this project; default stays repository-bound. Feature current_knowledge evaluates direct test observations only; AI reports remain unverified.",
       true,
       z.strictObject({ ...projectId, view: z.enum(["components", "features", "tasks"]).default("tasks"),
         coverage: z.enum(["repository", "service"]).default("repository"), repository: scope.optional(),
@@ -204,12 +205,65 @@ export function createTools(service: MemoryService, bound?: BoundMemory, recover
       z.strictObject({ ...runId, path, text, expected_hash: z.string().regex(/^[a-f0-9]{64}$/) }), input => documents.import(input.project_id, input.run_id, input.path, input.text, input.expected_hash));
   }
   if (attachments) Object.assign(tools,attachmentTools(attachments));
+  if (team) {
+    const teamScope = {
+      ...projectId,
+      repository: scope.default(bound?.binding.repository ?? "default"),
+      environment: scope.default(bound?.binding.environment ?? "development"),
+    };
+    tools["memory_register_member"] = define(
+      "Register or update a team member (role and LLM model) in this project so tasks and handoffs share stable member_key identities instead of free-text actor strings.",
+      false,
+      z.strictObject({ ...projectId, ...registerMemberFields }),
+      async input => team.registerMember(input),
+    );
+    tools["memory_list_members"] = define(
+      "List registered team members (role, model, current active task and waiting handoff counts) in this project scope.",
+      true,
+      z.strictObject({ ...projectId, repository: scope.optional(), environment: scope.optional() }),
+      async input => team.listMembers({
+        project_id: input.project_id,
+        repository: input.repository ?? bound?.binding.repository,
+        environment: input.environment ?? bound?.binding.environment,
+      }),
+    );
+    tools["memory_handoff_task"] = define(
+      "Create a root task or child handoff node in the team flow tree (who owns it, parent task, completion/handoff condition, related files, and optional linked run_id). Works identically over MCP and `skilly call` CLI.",
+      false,
+      z.strictObject({ ...teamScope, ...idempotency, ...handoffTaskFields }),
+      async input => team.handoffTask(input),
+    );
+    tools["memory_update_handoff"] = define(
+      "Update a team handoff node's status (pending, active, completed, blocked, needs_review), link an active run_id, reassign to_member_key, or record a human attention_note.",
+      false,
+      z.strictObject({ ...teamScope, ...updateHandoffFields }),
+      async input => team.updateHandoff(input),
+    );
+    tools["memory_query_team_flow"] = define(
+      "Read the team flow tree (roots with nested children and next_targets), human attention list (blocked, needs_review, and stale active tasks), and member roster as structured JSON.",
+      true,
+      z.strictObject({
+        ...projectId,
+        repository: scope.optional(),
+        environment: scope.optional(),
+        member_key: workKey.optional(),
+        status: z.enum([...handoffStatuses, "stale", "attention"]).optional(),
+        stale_minutes: z.int().min(1).max(43_200).default(60),
+        limit: z.int().min(1).max(200).default(100),
+      }),
+      async input => team.queryFlow({
+        ...input,
+        repository: input.repository ?? bound?.binding.repository,
+        environment: input.environment ?? bound?.binding.environment,
+      }),
+    );
+  }
   if (!bound) return tools;
   const { memory_register_project: _register, memory_list_projects: _list, ...scopedTools } = tools;
   return {
     ...scopedTools,
     memory_resolve_project: define(
-      "Identify the project configured for this connection, registering it locally if needed. Use its project_id and scope; never guess IDs from folder names.",
+      "Identify the bound project and return startup_briefing (active decisions, incomplete plans, recent summaries) for immediate context. Use its project_id and scope; never guess IDs from folder names.",
       false, z.strictObject({}), () => bound.resolve(),
     ),
   };
@@ -248,8 +302,8 @@ export class ToolDispatcher {
   private closed = false;
 
   constructor(service: MemoryService, private readonly bound?: BoundMemory, private readonly recovery?: WriteRecovery, skills?: SkillLibrary, documents?: MarkdownLibrary, taskEvents?: TaskEvents, plans?: SqlitePlans,
-    private readonly authority?: { status(id:string):JsonObject; assert(id:string):void }, knowledge?: CurrentKnowledgeReader, attachments?:AttachmentLibrary) {
-    this.tools = createTools(service, bound, recovery, (name, input) => this.call(name, input), skills, documents, taskEvents, plans, knowledge, attachments);
+    private readonly authority?: { status(id:string):JsonObject; assert(id:string):void }, knowledge?: CurrentKnowledgeReader, attachments?:AttachmentLibrary, team?: TeamFlowLibrary) {
+    this.tools = createTools(service, bound, recovery, (name, input) => this.call(name, input), skills, documents, taskEvents, plans, knowledge, attachments, team);
   }
 
   async call(name: string, input: unknown): Promise<JsonObject> {

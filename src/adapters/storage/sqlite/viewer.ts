@@ -1,4 +1,6 @@
 import { SqliteCurrentKnowledge } from "./current-knowledge.js";
+import { SqliteTeamFlow } from "./team.js";
+import { queryTeamFlowSchema } from "../../../core/team/model.js";
 import { currentKnowledgeQuery } from "../../../core/work/current-knowledge.js";
 import { planKey } from "../../../core/plans/model.js";
 import { SqliteTaskSkills } from "./task-skills.js";
@@ -83,6 +85,13 @@ export class SqliteViewer {
     const parsed = currentKnowledgeQuery.safeParse({ ...options, project_id: projectId });
     if (!parsed.success) throw new ViewerError("invalid_input", "현재 지식 조회 범위를 확인해 주세요.");
     return new SqliteCurrentKnowledge(this.db, this.sources, this.now).query(parsed.data);
+  }
+
+  teamFlow(projectId: string, options: Record<string, unknown> = {}) {
+    this.requireProject(projectId);
+    const parsed = queryTeamFlowSchema.safeParse({ ...options, project_id: projectId });
+    if (!parsed.success) throw new ViewerError("invalid_input", "팀 흐름 조회 조건을 확인해 주세요.");
+    return new SqliteTeamFlow(this.db, this.now).queryFlow(parsed.data);
   }
 
   decisions(projectId:string, input:Omit<DecisionQuery,"project_id">) {

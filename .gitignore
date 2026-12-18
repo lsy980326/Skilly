@@ -24,7 +24,8 @@ exports/
 .dev.vars.*
 !.dev.vars.example
 
-# Generated local Codex integration (source lives under integrations/)
+# Generated local Codex and Antigravity integration (source lives under integrations/)
 .codex/config.toml
 .codex/hooks.json
 .agents/skills/use-skilly/
+.agents/plugins/

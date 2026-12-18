@@ -11,6 +11,13 @@ export type StructuredReport = {
   checks?: { name: string; result: "passed" | "failed" | "not_run"; detail?: string | undefined }[] | undefined;
   limitations?: string[] | undefined;
   next_steps?: string[] | undefined;
+  technical?: {
+    files?: string[] | undefined;
+    symbols?: string[] | undefined;
+    commands?: string[] | undefined;
+    record_ids?: string[] | undefined;
+    context?: string | undefined;
+  } | undefined;
   feature_updates?: { key: string; state: FeatureState; summary: string }[] | undefined;
 };
 export type WorkLinks = { components?: Component[] | undefined; features?: Feature[] | undefined };
@@ -39,4 +46,5 @@ export interface WorkReader {
   identity(projectId: string, runId: string): WorkIdentity;
   report(projectId: string, recordId: string): StructuredReport | undefined;
   overview(input: OverviewQuery): JsonObject;
+  briefing?(projectId: string, scope: { repository: string; environment: string; component?: string | undefined }): JsonObject;
 }

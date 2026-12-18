@@ -31,6 +31,11 @@ export class BoundMemory {
       project: { id, key: this.binding.key, name: this.binding.name },
       scope: { repository: this.binding.repository, environment: this.binding.environment },
       ...(this.binding.component ? { component: this.binding.component } : {}),
+      startup_briefing: this.service.startupBriefing(id, {
+        repository: this.binding.repository,
+        environment: this.binding.environment,
+        component: this.binding.component?.key,
+      }),
       capture: "agent_reports_only", currentness: "unverified",
       next_tool: "memory_query_context",
     };

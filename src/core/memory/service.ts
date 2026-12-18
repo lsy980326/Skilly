@@ -45,6 +45,13 @@ export class MemoryService {
     return this.store.findProject(key);
   }
 
+  startupBriefing(projectId: string, scope: { repository: string; environment: string; component?: string | undefined }): JsonObject {
+    return this.store.work.briefing?.(projectId, scope) ?? {
+      active_decisions: [], incomplete_plans: [], recent_summaries: [],
+      claims_verified: false, agent_reports_promoted: false,
+    };
+  }
+
   async registerComponent(projectId: string, component: Component): Promise<JsonObject> {
     return this.mutate(projectId, `component-binding:v1:${component.key}:${component.name}`, { operation: "component", component }, async () => {
       const project = await this.requireProject(projectId);
@@ -77,6 +84,10 @@ export class MemoryService {
           status: "persisted", run: parseJsonObject(JSON.stringify({ ...run,
             ...(input.title ? { title: input.title } : {}), ...(input.branch ? { branch: input.branch } : {}), ...workLinks })),
           capture: "agent_reports_only", current_knowledge: [],
+          startup_briefing: this.startupBriefing(project.id, {
+            repository: run.repository, environment: run.environment,
+            component: workLinks.components?.[0]?.key,
+          }),
           next_tool: "memory_query_context",
         },
       };
@@ -188,14 +199,22 @@ export class MemoryService {
       project_revision: project.revision, current_knowledge: [], records: page,
       capture: "agent_reports_only", currentness: "unverified",
       decision_guidance: "Decision records are historical reports. Use memory_query_decisions for explicit current/replaced/withdrawn/conflicting decisions; never choose the newest prose as fact.",
-      search: "literal_terms_prefix_and_scoped_substring",
+      search: "literal_terms_reports_and_partial_fallback",
       truncated: false, next_cursor: null,
     };
     for (const record of records.slice(0, input.limit)) {
       const body = Array.from(record.body).slice(0, 400).join("");
+      const report = this.store.work.report(project.id, record.id);
+      const reportSummary = report ? parseJsonObject(JSON.stringify({
+        title: report.title,
+        summary: Array.from(report.summary).slice(0, 240).join(""),
+        ...(report.technical?.files?.length ? { files: report.technical.files } : {}),
+        ...(report.technical?.symbols?.length ? { symbols: report.technical.symbols } : {}),
+      })) : undefined;
       page.push({
         id: record.id, run_id: record.run_id, topic: record.topic, kind: record.kind,
         excerpt: body, excerpt_truncated: body.length < record.body.length,
+        ...(reportSummary ? { report_summary: reportSummary } : {}),
         provenance: "agent_report", knowledge_status: recordStatus(record, input.source_fingerprint),
         observed_at: record.observed_at, recorded_at: record.recorded_at,
         source_fingerprint: record.source_fingerprint, superseded_by: record.superseded_by,

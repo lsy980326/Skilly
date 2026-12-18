@@ -1,4 +1,5 @@
 import { createCurrentKnowledge } from "./current-knowledge.js";
+import { createTeamFlow } from "./team-flow.js";
 import { createAttachments } from "./attachments.js";
 import { renderTaskSkills, mergeTaskSkillRefresh } from "./task-skills.js";
 import { renderPlanList, renderPlanDetail, planIdentity } from "./plans.js";
@@ -809,6 +810,14 @@ document.addEventListener("visibilitychange", () => {
   $("#simple-dashboard").classList.toggle("motion-paused", factoryPaused || document.hidden);
   if (!document.hidden) { refreshRelativeTimes(); void refresh(true); }
   schedule();
+});
+let teamFlow;
+$("#browse-team-flow").addEventListener("click", () => {
+  teamFlow ??= createTeamFlow({
+    document, request: api,
+    onTask: async id => { try { setSimpleMode(false); await changeView("runs"); await openRun(id); } catch (error) { showError(error); } },
+  });
+  void teamFlow.open(state.projects.find(p => p.id === state.project)).catch(showError);
 });
 let currentKnowledge;
 $("#browse-knowledge").addEventListener("click",()=>{
